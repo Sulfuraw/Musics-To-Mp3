@@ -1,4 +1,4 @@
-
+# Devstral
 import os
 import json
 from collections import defaultdict
@@ -48,7 +48,6 @@ GENRE_GROUPS = {
     ),
 }
 
-
 def classify_genre(genre):
     genre = genre.casefold().strip()
     return next(
@@ -59,7 +58,6 @@ def classify_genre(genre):
         ),
         "Unknown",
     )
-
 
 class MusicCurator:
     def __init__(self):
@@ -126,39 +124,27 @@ class MusicCurator:
 
             page = self.sp.next(page) if page["next"] else None
 
-        ####### OLD Way to do: Deprecated genre data from spotify artist
-        # artist_ids = { # Unique artist
-        #     track["artist_id"] for track in tracks if track["artist_id"]
-        # }
-        # # Retrieve and cache genres only for artists not already cached.
-        # new_artist_ids = artist_ids - self.genre_cache.keys()
-        # for artist_id in new_artist_ids:
-        #     artist = self.sp.artist(artist_id)
-        #     self.genre_cache[artist_id] = artist.get("genres", [])
-        # if new_artist_ids:
-        #     with open(GENRE_CACHE, "w", encoding="utf-8") as file:
-        #         json.dump(self.genre_cache, file, indent=2)
-        # # Keep all metadata together for subsequent grouping.
-        # for track in tracks:
-        #     genres = self.genre_cache.get(track["artist_id"], [])
-        #     # Possible improvement: Take all genre of an artist to check unk or bigger cat
-        #     # Here we decided to take into account only the first
-        #     category = self.classify_genre(genres[0]) if genres else "Unknown"
-        #     track.update({
-        #         "genres": genres,
-        #         "category": category,
-        #         "unknown_first_genre": category == "Unknown",
-        #     })
-        ##### New Way to do: LastFM API: Track then Album then Artist
+        # LastFM API: Track then Album then Artist
         for track in tracks:
             key = f"{track['main_artist'].casefold()}::{track['name'].casefold()}"
 
             if key not in self.genre_cache:
-                self.genre_cache[key] = self.fetch_track_genres(
-                    track["main_artist"],
-                    track["name"],
-                    track["album"],
-                )
+                # Check if the artist has been classified before
+                artist_key = f"{track['main_artist'].casefold()}::"
+                artist_classified = False
+
+                for cached_key in self.genre_cache:
+                    if cached_key.startswith(artist_key):
+                        artist_classified = True
+                        self.genre_cache[key] = self.genre_cache[cached_key]
+                        break
+
+                if not artist_classified:
+                    self.genre_cache[key] = self.fetch_track_genres(
+                        track["main_artist"],
+                        track["name"],
+                        track["album"],
+                    )
 
             genres = self.genre_cache[key]
 
@@ -233,8 +219,8 @@ class MusicCurator:
 
         print(f"Created: {name} ({len(uris)} tracks)")
 
-    # NEW FUNCTION FOR LASTFM:
     def fetch_track_genres(self, artist, title, album):
+        """ LastFM API lookup for genre tags """
         lookups = [
             ("track.getTopTags", {"artist": artist, "track": title}),
             ("album.getTopTags", {"artist": artist, "album": album}),
@@ -279,6 +265,25 @@ class MusicCurator:
 
         return list(dict.fromkeys(genres))
 
+    def classify_unknown_tracks(self, tracks):
+        """Allow user to classify unknown tracks."""
+        unknown_tracks = [track for track in tracks if track["unknown_first_genre"]]
+
+        if not unknown_tracks:
+            return
+
+        print("--- Classify Unknown Tracks ---")
+
+        for track in unknown_tracks:
+            print(f"{track['name']} - {track['artist']}")
+            tags = input("Enter tags (comma-separated): ").strip().split(",")
+            tags = [tag.strip() for tag in tags]
+
+            key = f"{track['main_artist'].casefold()}::{track['name'].casefold()}"
+            self.genre_cache[key] = tags
+
+        with open(GENRE_CACHE, "w", encoding="utf-8") as file:
+            json.dump(self.genre_cache, file, indent=2)
 
 def print_groups(groups):
     print("--- Grouping Results ---")
@@ -288,7 +293,6 @@ def print_groups(groups):
 
         for track in tracks:
             print(f"  - {track['name']} - {track['artist']}")
-
 
 if __name__ == "__main__":
     curator = MusicCurator()
@@ -329,6 +333,9 @@ if __name__ == "__main__":
         print("\nCreating playlists...")
         for name, tracks in groups.items():
             if tracks:
-                self.create_spotify_playlist(name, tracks)
+                curator.create_spotify_playlist(name, tracks)
     else:
         print("No playlists created.")
+
+    # Classify unknown tracks
+    curator.classify_unknown_tracks(tracks)
