@@ -1,8 +1,10 @@
 import os
 import sys
-from dotenv import load_dotenv
+
 import spotipy
+from dotenv import load_dotenv
 from spotipy.oauth2 import SpotifyOAuth
+
 from mp3_song_downloader import download_song_as_mp3
 
 # Load environment variables from .env file

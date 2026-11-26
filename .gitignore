@@ -2,6 +2,7 @@
 .spotify_cache
 .cache
 track_genres.json
+artists_tags.json
 *.pyc
 __pycache__/
 downloads/

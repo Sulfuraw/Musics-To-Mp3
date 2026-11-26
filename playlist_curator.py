@@ -1,18 +1,19 @@
-# Devstral
-import os
 import json
+import os
 from collections import defaultdict
-import spotipy
+
 import requests
+import spotipy
 from dotenv import load_dotenv
-from spotipy.oauth2 import SpotifyOAuth
 from spotipy.exceptions import SpotifyException
+from spotipy.oauth2 import SpotifyOAuth
 
 load_dotenv()
 
-GENRE_CACHE = "track_genres.json"
+ARTISTS_TAGS_CACHE = "artists_tags.json"
 LASTFM_API_KEY = os.getenv("LASTFM_API_KEY")
 
+# fmt: off
 GENRE_GROUPS = {
     "Hip-Hop & R&B": (
         "hip hop", "hip-hop", "rap", "r&b", "soul", "funk",
@@ -47,6 +48,8 @@ GENRE_GROUPS = {
         "girl group", "europop", "bedroom pop",
     ),
 }
+# fmt: on
+
 
 def classify_genre(genre):
     genre = genre.casefold().strip()
@@ -59,6 +62,14 @@ def classify_genre(genre):
         "Unknown",
     )
 
+
+def categorize_music(tags):
+    """Return the category of the first tag that matches a group."""
+    return next(
+        (cat for genre in tags if (cat := classify_genre(genre)) != "Unknown"), "Unknown"
+    )
+
+
 class MusicCurator:
     def __init__(self):
         auth = SpotifyOAuth(
@@ -70,12 +81,17 @@ class MusicCurator:
         )
 
         self.sp = spotipy.Spotify(auth_manager=auth)
+        self.session = requests.Session()  # For lastfm api request
 
-        if os.path.exists(GENRE_CACHE):
-            with open(GENRE_CACHE, "r", encoding="utf-8") as file:
-                self.genre_cache = json.load(file)
+        if os.path.exists(ARTISTS_TAGS_CACHE):
+            with open(ARTISTS_TAGS_CACHE, "r", encoding="utf-8") as file:
+                self.artists_tags = json.load(file)
         else:
-            self.genre_cache = {}
+            self.artists_tags = {}
+
+    def save_cache(self):
+        with open(ARTISTS_TAGS_CACHE, "w", encoding="utf-8") as file:
+            json.dump(self.artists_tags, file, indent=2)
 
     def get_user_playlist(self):
         """List owned and followed playlists and let the user select one."""
@@ -85,6 +101,9 @@ class MusicCurator:
         while page:
             playlists.extend(page["items"])
             page = self.sp.next(page) if page["next"] else None
+
+        if not playlists:
+            raise RuntimeError("No playlists found.")
 
         print("--- Your Spotify Playlists ---")
 
@@ -96,7 +115,7 @@ class MusicCurator:
         return playlists[choice]
 
     def fetch_all_tracks(self, playlist_id):
-        """Fetch tracks, artist genres and categories."""
+        """Fetch the playlist tracks and categorize each one from its artists' tags."""
         tracks = []
 
         page = self.sp.playlist_items(playlist_id, limit=100)
@@ -109,91 +128,92 @@ class MusicCurator:
                 if not raw or raw.get("type") != "track" or raw.get("is_local"):
                     continue
 
-                artists = raw["artists"]
-                main_artist = artists[0]
-
-                tracks.append({
-                    "id": raw["id"],
-                    "uri": raw["uri"],
-                    "name": raw["name"],
-                    "artist": ", ".join(a["name"] for a in artists),
-                    "main_artist": main_artist["name"],
-                    "album": raw["album"]["name"],
-                    "artist_id": main_artist["id"],
-                })
+                tracks.append(
+                    {
+                        "uri": raw["uri"],
+                        "name": raw["name"],
+                        "artists": [art["name"] for art in raw["artists"]],
+                        "album": raw["album"]["name"],
+                    }
+                )
 
             page = self.sp.next(page) if page["next"] else None
 
-        # LastFM API: Track then Album then Artist
-        for track in tracks:
-            key = f"{track['main_artist'].casefold()}::{track['name'].casefold()}"
-
-            if key not in self.genre_cache:
-                # Check if the artist has been classified before
-                artist_key = f"{track['main_artist'].casefold()}::"
-                artist_classified = False
-
-                for cached_key in self.genre_cache:
-                    if cached_key.startswith(artist_key):
-                        artist_classified = True
-                        self.genre_cache[key] = self.genre_cache[cached_key]
-                        break
-
-                if not artist_classified:
-                    self.genre_cache[key] = self.fetch_track_genres(
-                        track["main_artist"],
-                        track["name"],
-                        track["album"],
-                    )
-
-            genres = self.genre_cache[key]
-
-            category = next(
-                (
-                    classify_genre(genre)
-                    for genre in genres
-                    if classify_genre(genre) != "Unknown"
-                ),
-                "Unknown",
-            )
-
-            track.update({
-                "genres": genres,
-                "category": category,
-                "unknown_first_genre": category == "Unknown",
-            })
-
-        with open(GENRE_CACHE, "w", encoding="utf-8") as file:
-            json.dump(self.genre_cache, file, indent=2)
-
-        self.print_unknown_genres(tracks)
+        try:
+            for track in tracks:
+                track["category"] = self.categorize_track(track)
+        finally:
+            self.save_cache()
 
         return tracks
 
-    @staticmethod
-    def print_unknown_genres(tracks):
-        """Display unmatched genre tags to improve genre classification."""
-        unknown = defaultdict(set)
-        missing = set()
+    def get_artist_tags(self, artist):
+        """Tags from the cache, or from Last.fm (then cached)."""
+        key = artist.casefold()
+
+        if key not in self.artists_tags:
+            tags = self.fetch_artist_tags(artist)
+            if tags is None:  # Retry next run
+                return []
+
+            self.artists_tags[key] = tags
+
+        return self.artists_tags[key]
+
+    def categorize_track(self, track):
+        """Category of the first artist (in credit order) whose tags match a group."""
+        return next(
+            (
+                category
+                for artist in track["artists"]
+                if (category := categorize_music(self.get_artist_tags(artist)))
+                != "Unknown"
+            ),
+            "Unknown",
+        )
+
+    def complete_missing_tags(self, tracks):
+        """Offer to tag the still-unclassified artists and cache the answers."""
+        unknown = set()
+        for track in tracks:
+            if track["category"] == "Unknown":
+                unknown.add(track["artists"][0])
+
+        if not unknown:
+            return
+
+        answer = (
+            input(
+                f"\n{len(unknown)} artists are still unclassified. Add tags for them now? (y/n): "
+            )
+            .strip()
+            .casefold()
+        )
+
+        if answer not in ("y", "yes"):
+            return
+
+        print("--- Classify Unknown Artists (Enter = skip, q = stop) ---")
+
+        try:
+            for artist in unknown:
+                print(f"\n{artist}?:")
+
+                answer = input("Enter tags (comma-separated): ").strip()
+
+                tags = [tag.strip() for tag in answer.split(",") if tag.strip()]
+
+                if tags:
+                    key = artist.casefold()
+                    # New tags first so they take priority over existing ones
+                    self.artists_tags[key] = list(
+                        dict.fromkeys(tags + self.artists_tags.get(key, []))
+                    )
+        finally:
+            self.save_cache()
 
         for track in tracks:
-            if not track["genres"]:
-                missing.add(track["artist"])
-
-            if track["unknown_first_genre"]:
-                genre = track["genres"][0] if track["genres"] else "Unknown"
-                unknown[genre].add(track["artist"])
-
-        if unknown:
-            print("--- Unclassified Genres ---")
-
-            for genre, artists in sorted(unknown.items()):
-                print(f"{genre}: {', '.join(sorted(artists))}")
-
-        if missing:
-            print("--- Artists Without Spotify Genre Data ---")
-            for artist in sorted(missing):
-                print(artist)
+            track["category"] = self.categorize_track(track)
 
     @staticmethod
     def group_by_genre(tracks):
@@ -207,27 +227,28 @@ class MusicCurator:
 
     def create_spotify_playlist(self, name, tracks):
         """Create a private Spotify playlist and add its tracks."""
-        playlist = self.sp.current_user_playlist_create(name=name[:100], public=False)
+        try:
+            uris = [track["uri"] for track in tracks]
+            playlist = self.sp.current_user_playlist_create(name=name[:100], public=False)
 
-        uris = [track["uri"] for track in tracks]
+            for index in range(0, len(uris), 100):
+                self.sp.playlist_add_items(playlist["id"], uris[index : index + 100])
 
-        for index in range(0, len(uris), 100):
-            self.sp.playlist_add_items(
-                playlist["id"],
-                uris[index:index + 100],
-            )
+            print(f"Created: {name} ({len(tracks)} tracks)")
+        except SpotifyException as e:
+            print(f"Error creating playlist: HTTP {e.http_status} - {e.msg}")
+        except KeyError as e:
+            print(f"Missing key {e} in track dict")
 
-        print(f"Created: {name} ({len(uris)} tracks)")
-
-    def fetch_track_genres(self, artist, title, album):
-        """ LastFM API lookup for genre tags """
+    def fetch_artist_tags(self, artist):
+        """LastFM API lookup for artist tags"""
         lookups = [
-            ("track.getTopTags", {"artist": artist, "track": title}),
-            ("album.getTopTags", {"artist": artist, "album": album}),
-            ("artist.getTopTags", {"artist": artist}),
+            ## Rarely return anything sadly so instead of per-track tags,
+            ## We save artist tags only
+            # ("track.getTopTags", {"artist": artist, "track": title}),
+            # ("album.getTopTags", {"artist": artist, "album": album}),
+            ("artist.getTopTags", {"artist": artist})
         ]
-
-        genres = []
 
         for method, params in lookups:
             try:
@@ -245,45 +266,22 @@ class MusicCurator:
 
                 response.raise_for_status()
                 data = response.json()
+            except (requests.RequestException, ValueError) as error:
+                print(f"Last.fm error ({artist}): {error}")
+                continue
 
-                if data.get("error"):
-                    continue
+            if data.get("error"):
+                continue
 
-                tags = data.get("toptags", {}).get("tag", [])
+            tags = data.get("toptags", {}).get("tag", [])
 
-                if isinstance(tags, dict):
-                    tags = [tags]
+            if isinstance(tags, dict):
+                tags = [tags]
 
-                genres.extend(
-                    tag["name"]
-                    for tag in tags
-                    if tag.get("name")
-                )
+            return [tag["name"] for tag in tags if tag.get("name")]
 
-            except requests.RequestException as error:
-                print(f"Last.fm error ({method}): {error}")
+        return None
 
-        return list(dict.fromkeys(genres))
-
-    def classify_unknown_tracks(self, tracks):
-        """Allow user to classify unknown tracks."""
-        unknown_tracks = [track for track in tracks if track["unknown_first_genre"]]
-
-        if not unknown_tracks:
-            return
-
-        print("--- Classify Unknown Tracks ---")
-
-        for track in unknown_tracks:
-            print(f"{track['name']} - {track['artist']}")
-            tags = input("Enter tags (comma-separated): ").strip().split(",")
-            tags = [tag.strip() for tag in tags]
-
-            key = f"{track['main_artist'].casefold()}::{track['name'].casefold()}"
-            self.genre_cache[key] = tags
-
-        with open(GENRE_CACHE, "w", encoding="utf-8") as file:
-            json.dump(self.genre_cache, file, indent=2)
 
 def print_groups(groups):
     print("--- Grouping Results ---")
@@ -292,7 +290,8 @@ def print_groups(groups):
         print(f"{name}: {len(tracks)} tracks")
 
         for track in tracks:
-            print(f"  - {track['name']} - {track['artist']}")
+            print(f"  - {track['name']} - {', '.join(track['artists'])}")
+
 
 if __name__ == "__main__":
     curator = MusicCurator()
@@ -307,12 +306,10 @@ if __name__ == "__main__":
         tracks = curator.fetch_all_tracks(playlist["id"])
 
     except RuntimeError as error:
-        print(f"Error: {error}")
-        raise
+        raise SystemExit(f"Error: {error}")
 
     if not tracks:
-        print("No supported tracks found.")
-        raise
+        raise SystemExit("No supported tracks found.")
 
     print(f"Retrieved {len(tracks)} tracks.")
 
@@ -321,21 +318,16 @@ if __name__ == "__main__":
     # - Analyze user-owned or licensed audio for sentiment and tempo.
     # - Add mood-based grouping using independently sourced data.
 
-    groups = curator.group_by_genre(tracks)
+    curator.complete_missing_tags(tracks)
 
+    groups = curator.group_by_genre(tracks)
     print_groups(groups)
 
-    create_now = input(
-        "\nCreate these playlists on Spotify? (y/n): "
-    ).strip().casefold()
+    create_now = input("\nCreate these playlists on Spotify? (y/n): ").strip().casefold()
 
     if create_now in ("y", "yes"):
         print("\nCreating playlists...")
-        for name, tracks in groups.items():
-            if tracks:
-                curator.create_spotify_playlist(name, tracks)
+        for name, group in groups.items():
+            curator.create_spotify_playlist(name, group)
     else:
         print("No playlists created.")
-
-    # Classify unknown tracks
-    curator.classify_unknown_tracks(tracks)

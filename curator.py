@@ -1,9 +1,11 @@
-import os
 import json
-from dotenv import load_dotenv
-import spotipy
-from spotipy.oauth2 import SpotifyClientCredentials
+import os
+
 import requests
+import spotipy
+from dotenv import load_dotenv
+from spotipy.exceptions import SpotifyException
+from spotipy.oauth2 import SpotifyClientCredentials
 
 # Load environment variables
 load_dotenv()
@@ -11,6 +13,44 @@ SPOTIFY_CLIENT_ID = os.getenv("SPOTIFY_CLIENT_ID")
 SPOTIFY_CLIENT_SECRET = os.getenv("SPOTIFY_CLIENT_SECRET")
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL")
+
+# Genre bigger category because spotify API has a lot of genres
+# fmt: off
+GENRE_GROUPS = {
+    "Hip-Hop & R&B": (
+        "hip hop", "hip-hop", "rap", "r&b", "soul", "funk",
+        "trap", "drill", "grime", "boom bap", "neo soul",
+        "motown", "g-funk",
+    ),
+    "Rock & Metal": (
+        "rock", "metal", "punk", "alternative", "shoegaze",
+        "grunge", "emo", "hardcore", "new wave", "djent",
+        "metalcore", "post-punk",
+    ),
+    "Electronic & Dance": (
+        "electronic", "electro", "dance", "club", "bass",
+        "beat", "house", "techno", "trance", "dubstep",
+        "drum and bass", "dnb", "edm", "ambient", "idm",
+        "synthwave", "vaporwave", "lo-fi", "downtempo",
+        "hardstyle", "garage",
+    ),
+    "Jazz, Blues & Classical": (
+        "jazz", "blues", "classical", "piano", "instrumental",
+        "orchestra", "symphony", "baroque", "opera",
+        "soundtrack", "score", "bebop", "swing", "bossa nova",
+    ),
+    "Folk, Country & World": (
+        "country", "folk", "latin", "world", "african", "asian",
+        "acoustic", "reggae", "reggaeton", "salsa", "afrobeats",
+        "afropop", "k-pop", "j-pop", "chanson", "bluegrass",
+        "americana", "celtic", "flamenco",
+    ),
+    "Pop & Indie": (
+        "pop", "indie", "singer-songwriter", "boy band",
+        "girl group", "europop", "bedroom pop",
+    ),
+}
+# fmt: on
 
 
 class MusicCurator:
@@ -25,7 +65,7 @@ class MusicCurator:
         playlists = self.sp.current_user_playlists()
         print("\n--- Your Spotify Playlists ---")
         for i, pl in enumerate(playlists["items"]):
-            print(f"{i+1}. {pl['name']}")
+            print(f"{i + 1}. {pl['name']}")
 
         choice = int(input("Select a playlist number to analyze: ")) - 1
         return playlists["items"][choice]
@@ -68,53 +108,13 @@ Songs: {json.dumps(context_list)}"""
             response = requests.post(f"{OLLAMA_BASE_URL}/api", json=payload)
             response.raise_for_status()
             raw_response = response.json()["response"]
-            # TODO: Check if it's necessary and that it works
-            # Clean up markdown if LLM includes it
-            # if ["\", "\\\"\\\"\"] in raw_response:
-            #     raw_response = raw_response.replace(\"\\\"\\\"\\\"\", \"\").strip()
             return json.loads(raw_response)
-        except Exception as e:
+        except requests.exceptions.RequestException as e:
             print(f"LLM Error: {e}")
             return {}
 
-    # Genre bigger category because spotify API has a lot of genres
-    GENRE_GROUPS = {
-        "Hip-Hop & R&B": (
-            "hip hop", "hip-hop", "rap", "r&b", "soul", "funk",
-            "trap", "drill", "grime", "boom bap", "neo soul",
-            "motown", "g-funk",
-        ),
-        "Rock & Metal": (
-            "rock", "metal", "punk", "alternative", "shoegaze",
-            "grunge", "emo", "hardcore", "new wave", "djent",
-            "metalcore", "post-punk",
-        ),
-        "Electronic & Dance": (
-            "electronic", "electro", "dance", "club", "bass",
-            "beat", "house", "techno", "trance", "dubstep",
-            "drum and bass", "dnb", "edm", "ambient", "idm",
-            "synthwave", "vaporwave", "lo-fi", "downtempo",
-            "hardstyle", "garage",
-        ),
-        "Jazz, Blues & Classical": (
-            "jazz", "blues", "classical", "piano", "instrumental",
-            "orchestra", "symphony", "baroque", "opera",
-            "soundtrack", "score", "bebop", "swing", "bossa nova",
-        ),
-        "Folk, Country & World": (
-            "country", "folk", "latin", "world", "african", "asian",
-            "acoustic", "reggae", "reggaeton", "salsa", "afrobeats",
-            "afropop", "k-pop", "j-pop", "chanson", "bluegrass",
-            "americana", "celtic", "flamenco",
-        ),
-        "Pop & Indie": (
-            "pop", "indie", "singer-songwriter", "boy band",
-            "girl group", "europop", "bedroom pop",
-        ),
-    }
-
-    def group_by_genre(tracks):
-        print("\Grouping by genre...")
+    def group_by_genre(self, tracks):
+        print(r"\Grouping by genre...")
         context_list = [self.get_track_context(t) for t in tracks]
         # TODO: Adapt genres and the logic here to correspond to the
         # output of the function group_by_llm
@@ -128,7 +128,7 @@ Songs: {json.dumps(context_list)}"""
             return next(
                 (
                     category
-                    for category, keywords in self.GENRE_GROUPS.items()
+                    for category, keywords in GENRE_GROUPS.items()
                     if any(keyword in genre for keyword in keywords)
                 ),
                 "Unknown",
@@ -149,8 +149,8 @@ Songs: {json.dumps(context_list)}"""
             new_playlist = self.sp.user_playlist_create(user="me", name=name)
             self.sp.playlist_add_items(new_playlist["id"], track_uris)
             print(f"Successfully created playlist: {name}")
-        except Exception as e:
-            print(f"Error creating playlist: {e}")
+        except SpotifyException as e:
+            print(f"Error creating playlist: HTTP {e.http_status} - {e.msg}")
 
 
 if __name__ == "__main__":

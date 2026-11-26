@@ -1,6 +1,8 @@
 import os
 import sys
-import yt_dlp
+
+from yt_dlp import YoutubeDL
+from yt_dlp.utils import DownloadError
 
 
 def download_song_as_mp3(song_name):
@@ -38,12 +40,11 @@ def download_song_as_mp3(song_name):
 
     print(f"Searching for: {song_name}...")
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+    with YoutubeDL(ydl_opts) as ydl:
         try:
-            # This performs the search and the download/conversion in one go
             ydl.download([f"ytsearch1:{song_name}"])
             print(f"Successfully downloaded: {song_name}")
-        except Exception as e:
+        except DownloadError as e:
             print(f"An error occurred: {e}")
 
 
