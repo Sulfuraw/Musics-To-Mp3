@@ -5,25 +5,28 @@ from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError
 
 
-def download_song_as_mp3(song_name):
+def _mp3_exists(mp3_path):
+    return os.path.isfile(mp3_path) and os.path.getsize(mp3_path) > 0
+
+
+def download_song_as_mp3(song_name, download_dir="downloads"):
     # Create a downloads directory if it doesn't exist
-    download_dir = "downloads"
-    if not os.path.exists(download_dir):
-        os.makedirs(download_dir)
+    os.makedirs(download_dir, exist_ok=True)
 
     # Check if the song already exists to avoid redundant downloads
     # We sanitize the song name to create a safe filename
     safe_filename = "".join(
         [c for c in song_name if c.isalnum() or c in (" ", "-", "_")]
     ).rstrip()
-    file_path = os.path.join(download_dir, f"{safe_filename}")
 
-    if os.path.exists(file_path + ".mp3"):
+    file_path = os.path.join(download_dir, safe_filename)
+    mp3_path = file_path + ".mp3"
+    if _mp3_exists(mp3_path):
         print(f"Skipping: {song_name} (Already exists)")
-        return
+        return True
 
     # Configuration for yt-dlp
-    # This tells yt-dlp to find the best audio and convert it to mp3 via ffmpeg
+    # Best audio and mp3 convertion via ffmpeg
     ydl_opts = {
         "format": "bestaudio/best",
         "postprocessors": [
@@ -36,16 +39,23 @@ def download_song_as_mp3(song_name):
         "outtmpl": file_path,
         "default_search": "ytsearch",  # Search YouTube automatically
         "noplaylist": True,  # Only download one result only
+        "overwrites": False,
+        "quiet": True,
+        "no_warnings": True,
     }
-
-    print(f"Searching for: {song_name}...")
 
     with YoutubeDL(ydl_opts) as ydl:
         try:
             ydl.download([f"ytsearch1:{song_name}"])
-            print(f"Successfully downloaded: {song_name}")
+            if _mp3_exists(mp3_path):
+                print(f"Download successfull: '{song_name}'")
+                return True
+            else:
+                print(f"Download failed: '{song_name}'")
+                return False
         except DownloadError as e:
-            print(f"An error occurred: {e}")
+            print(f"Download failed: '{song_name}': {e}")
+            return False
 
 
 if __name__ == "__main__":

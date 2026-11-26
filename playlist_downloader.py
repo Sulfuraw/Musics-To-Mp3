@@ -3,6 +3,7 @@ import sys
 
 import spotipy
 from dotenv import load_dotenv
+from spotipy.exceptions import SpotifyException
 from spotipy.oauth2 import SpotifyOAuth
 
 from mp3_song_downloader import download_song_as_mp3
@@ -29,32 +30,56 @@ auth_manager = SpotifyOAuth(
 sp = spotipy.Spotify(auth_manager=auth_manager)
 
 
-def download_spotify_playlist(playlist_url):
-    # Extract Playlist ID
-    # Logic handles both full URLs (with share id too) and just playlist IDs
-    playlist_id = playlist_url.split("/")[-1].split("?")[0]
+def _extract_playlist_id(playlist_url):
+    """Validate input and extract the playlist ID. Raises ValueError on bad input."""
+    if not playlist_url or not playlist_url.strip():
+        raise ValueError("No playlist URL or ID provided.")
+    playlist_id = playlist_url.strip().split("/")[-1].split("?")[0].split("#")[0]
+    if not playlist_id:
+        raise ValueError(f"Could not extract a playlist ID from: {playlist_url!r}")
+    return playlist_id
 
+
+def download_spotify_playlist(playlist_url):
+    """Download a Spotify playlist to a local directory."""
+    try:
+        playlist_id = _extract_playlist_id(playlist_url)
+    except ValueError as e:
+        print(f"Invalid input: {e}")
+        return {"fetched": 0, "downloaded": 0, "failed": 0, "error": str(e)}
+
+    # Gather the playlist's tracks via Spotify API
     try:
         results = sp.playlist_items(playlist_id)
         tracks = results["items"]
 
-        # Handle pagination if the playlist has more than 50-100 tracks
         while results["next"]:
             results = sp.next(results)
             tracks.extend(results["items"])
+    except SpotifyException as e:
+        print(f"Spotify error fetching playlist: {e}")
+        return {"fetched": 0, "downloaded": 0, "failed": 0, "error": str(e)}
 
-        print(f"Found {len(tracks)} tracks. Starting downloads...")
+    print(f"Found {len(tracks)} tracks. Starting downloads...")
 
-        for item in tracks:
-            track = item["item"]
-            track_name = track["name"]
-            artist_name = track["artists"][0]["name"]
-            query = f"{track_name} - {artist_name}"
+    # Download each track listed in the playlist
+    downloaded = failed = 0
+    for item in tracks:
+        track = item.get("item")
+        if not track or not (track_name := track.get("name")):
+            failed += 1
+            continue
+        artists = track.get("artists") or [{}]
+        artist_name = artists[0].get("name", "Unknown")
+        query = f"{track_name} - {artist_name}"
 
-            download_song_as_mp3(query)
+        if download_song_as_mp3(query):
+            downloaded += 1
+        else:
+            failed += 1
 
-    except Exception as e:
-        print(f"An error occurred while fetching the playlist: {e}")
+    print(f"Done. Downloaded: {downloaded}, Failed: {failed}")
+    return {"fetched": len(tracks), "downloaded": downloaded, "failed": failed}
 
 
 if __name__ == "__main__":

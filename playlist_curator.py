@@ -252,7 +252,7 @@ class MusicCurator:
 
         for method, params in lookups:
             try:
-                response = requests.get(
+                response = self.session.get(
                     "https://ws.audioscrobbler.com/2.0/",
                     params={
                         "method": method,
