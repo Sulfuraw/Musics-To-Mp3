@@ -89,30 +89,45 @@ class MusicCurator:
         else:
             self.artists_tags = {}
 
+        self.user_known_playlists = []
+
     def save_cache(self):
         with open(ARTISTS_TAGS_CACHE, "w", encoding="utf-8") as file:
             json.dump(self.artists_tags, file, indent=2)
 
     def get_user_playlist(self):
         """List owned and followed playlists and let the user select one."""
-        playlists = []
+        # Reset (multiple call case) and populate the user known playlists variable
+        self.user_known_playlists = []
         page = self.sp.current_user_playlists(limit=50)
-
         while page:
-            playlists.extend(page["items"])
+            self.user_known_playlists.extend(page["items"])
             page = self.sp.next(page) if page["next"] else None
-
-        if not playlists:
+        if not self.user_known_playlists:
             raise RuntimeError("No playlists found.")
 
         print("--- Your Spotify Playlists ---")
 
-        for index, playlist in enumerate(playlists, 1):
+        for index, playlist in enumerate(self.user_known_playlists, 1):
             owner = playlist["owner"].get("display_name") or "Unknown"
             print(f"{index}. {playlist['name']} — {owner}")
 
         choice = int(input("\nSelect a playlist number: ")) - 1
-        return playlists[choice]
+        return self.user_known_playlists[choice]
+
+    def get_playlist_track_uris(self, playlist_id):
+        """Return the set of track URIs currently in the playlist."""
+        uris = set()
+        page = self.sp.playlist_items(playlist_id, limit=100)
+
+        while page:
+            for entry in page["items"]:
+                raw = entry.get("item")
+                if raw and raw.get("type") == "track" and raw.get("uri"):
+                    uris.add(raw["uri"])
+            page = self.sp.next(page) if page["next"] else None
+
+        return uris
 
     def fetch_all_tracks(self, playlist_id):
         """Fetch the playlist tracks and categorize each one from its artists' tags."""
@@ -225,18 +240,47 @@ class MusicCurator:
 
         return dict(groups)
 
-    def create_spotify_playlist(self, name, tracks):
-        """Create a private Spotify playlist and add its tracks."""
+    def sync_playlist(self, name, tracks):
+        """Add missing tracks to the existing playlist, or create it if absent."""
         try:
-            uris = [track["uri"] for track in tracks]
+            new_track_uris = [track["uri"] for track in tracks]
+            # During creation of new playlists, they are not added to the list used here
+            # Cause we don't add two times the same.
+            existing_playlist = next(
+                (
+                    p
+                    for p in self.user_known_playlists
+                    if p["name"].casefold() == name.casefold()
+                ),
+                None,
+            )
+
+            if existing_playlist:
+                existing_uris = self.get_playlist_track_uris(existing_playlist["id"])
+                missing = [uri for uri in new_track_uris if uri not in existing_uris]
+
+                if not missing:
+                    print(f"Up to date: {name} ({len(new_track_uris)} tracks)")
+                    return
+
+                for index in range(0, len(missing), 100):
+                    self.sp.playlist_add_items(
+                        existing_playlist["id"], missing[index : index + 100]
+                    )
+
+                print(f"Updated: {name} (+{len(missing)} tracks)")
+                return
+
             playlist = self.sp.current_user_playlist_create(name=name[:100], public=False)
 
-            for index in range(0, len(uris), 100):
-                self.sp.playlist_add_items(playlist["id"], uris[index : index + 100])
+            for index in range(0, len(new_track_uris), 100):
+                self.sp.playlist_add_items(
+                    playlist["id"], new_track_uris[index : index + 100]
+                )
 
             print(f"Created: {name} ({len(tracks)} tracks)")
         except SpotifyException as e:
-            print(f"Error creating playlist: HTTP {e.http_status} - {e.msg}")
+            print(f"Error syncing playlist: HTTP {e.http_status} - {e.msg}")
         except KeyError as e:
             print(f"Missing key {e} in track dict")
 
@@ -305,7 +349,7 @@ if __name__ == "__main__":
 
         tracks = curator.fetch_all_tracks(playlist["id"])
 
-    except RuntimeError as error:
+    except (RuntimeError, SpotifyException) as error:
         raise SystemExit(f"Error: {error}")
 
     if not tracks:
@@ -323,11 +367,15 @@ if __name__ == "__main__":
     groups = curator.group_by_genre(tracks)
     print_groups(groups)
 
-    create_now = input("\nCreate these playlists on Spotify? (y/n): ").strip().casefold()
+    create_now = (
+        input("\nCreate/Update these playlists on Spotify? (y/n): ").strip().casefold()
+    )
 
     if create_now in ("y", "yes"):
-        print("\nCreating playlists...")
+        print("\nSyncing playlists...")
         for name, group in groups.items():
-            curator.create_spotify_playlist(name, group)
+            if name == "Unknown":
+                continue
+            curator.sync_playlist(name, group)
     else:
         print("No playlists created.")

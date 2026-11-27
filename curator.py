@@ -5,12 +5,10 @@ import requests
 import spotipy
 from dotenv import load_dotenv
 from spotipy.exceptions import SpotifyException
-from spotipy.oauth2 import SpotifyClientCredentials
+from spotipy.oauth2 import SpotifyOAuth
 
 # Load environment variables
 load_dotenv()
-SPOTIFY_CLIENT_ID = os.getenv("SPOTIFY_CLIENT_ID")
-SPOTIFY_CLIENT_SECRET = os.getenv("SPOTIFY_CLIENT_SECRET")
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL")
 
@@ -55,10 +53,15 @@ GENRE_GROUPS = {
 
 class MusicCurator:
     def __init__(self):
-        auth_manager = SpotifyClientCredentials(
-            client_id=SPOTIFY_CLIENT_ID, client_secret=SPOTIFY_CLIENT_SECRET
+        auth = SpotifyOAuth(
+            client_id=os.getenv("SPOTIFY_CLIENT_ID"),
+            client_secret=os.getenv("SPOTIFY_CLIENT_SECRET"),
+            redirect_uri=os.getenv("SPOTIPY_REDIRECT_URI"),
+            scope="playlist-read-private playlist-read-collaborative playlist-modify-private",
+            cache_path=".spotify_cache",
         )
-        self.sp = spotipy.Spotify(auth_manager=auth_manager)
+
+        self.sp = spotipy.Spotify(auth_manager=auth)
 
     def get_user_playlists(self):
         """Fetches and lists user playlists for selection."""
