@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from collections import defaultdict
 
 import requests
@@ -12,6 +13,8 @@ load_dotenv()
 
 ARTISTS_TAGS_CACHE = "artists_tags.json"
 LASTFM_API_KEY = os.getenv("LASTFM_API_KEY")
+OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL")
 
 # fmt: off
 GENRE_GROUPS = {
@@ -70,7 +73,9 @@ def categorize_music(tags):
     )
 
 
-class MusicCurator:
+class BaseCurator:
+    """Shared Spotify auth, playlist selection, track fetching, sync and printing."""
+
     def __init__(self):
         auth = SpotifyOAuth(
             client_id=os.getenv("SPOTIFY_CLIENT_ID"),
@@ -81,7 +86,7 @@ class MusicCurator:
         )
 
         self.sp = spotipy.Spotify(auth_manager=auth)
-        self.session = requests.Session()  # For lastfm api request
+        self.session = requests.Session()  # For Last.fm API requests
 
         if os.path.exists(ARTISTS_TAGS_CACHE):
             with open(ARTISTS_TAGS_CACHE, "r", encoding="utf-8") as file:
@@ -130,7 +135,7 @@ class MusicCurator:
         return uris
 
     def fetch_all_tracks(self, playlist_id):
-        """Fetch the playlist tracks and categorize each one from its artists' tags."""
+        """Fetch the playlist tracks (uri/name/artists/album). Categorization is left to subclasses."""
         tracks = []
 
         page = self.sp.playlist_items(playlist_id, limit=100)
@@ -154,91 +159,7 @@ class MusicCurator:
 
             page = self.sp.next(page) if page["next"] else None
 
-        try:
-            for track in tracks:
-                track["category"] = self.categorize_track(track)
-        finally:
-            self.save_cache()
-
         return tracks
-
-    def get_artist_tags(self, artist):
-        """Tags from the cache, or from Last.fm (then cached)."""
-        key = artist.casefold()
-
-        if key not in self.artists_tags:
-            tags = self.fetch_artist_tags(artist)
-            if tags is None:  # Retry next run
-                return []
-
-            self.artists_tags[key] = tags
-
-        return self.artists_tags[key]
-
-    def categorize_track(self, track):
-        """Category of the first artist (in credit order) whose tags match a group."""
-        return next(
-            (
-                category
-                for artist in track["artists"]
-                if (category := categorize_music(self.get_artist_tags(artist)))
-                != "Unknown"
-            ),
-            "Unknown",
-        )
-
-    def complete_missing_tags(self, tracks):
-        """Offer to tag the still-unclassified artists and cache the answers."""
-        unknown = set()
-        for track in tracks:
-            if track["category"] == "Unknown":
-                unknown.add(track["artists"][0])
-
-        if not unknown:
-            return
-
-        answer = (
-            input(
-                f"\n{len(unknown)} artists are still unclassified. Add tags for them now? (y/n): "
-            )
-            .strip()
-            .casefold()
-        )
-
-        if answer not in ("y", "yes"):
-            return
-
-        print("--- Classify Unknown Artists (Enter = skip, q = stop) ---")
-
-        try:
-            for artist in unknown:
-                print(f"\n{artist}?:")
-
-                answer = input("Enter tags (comma-separated): ").strip()
-
-                tags = [tag.strip() for tag in answer.split(",") if tag.strip()]
-
-                if tags:
-                    key = artist.casefold()
-                    # New tags first so they take priority over existing ones
-                    self.artists_tags[key] = list(
-                        dict.fromkeys(tags + self.artists_tags.get(key, []))
-                    )
-        finally:
-            self.save_cache()
-
-        for track in tracks:
-            track["category"] = self.categorize_track(track)
-
-    @staticmethod
-    def group_by_genre(tracks):
-        """Group tracks using their previously calculated categories."""
-        groups = defaultdict(list)
-
-        for track in tracks:
-            groups[track["category"]].append(track)
-
-        return dict(groups)
 
     def sync_playlist(self, name, tracks):
         """Add missing tracks to the existing playlist, or create it if absent."""
@@ -284,6 +205,20 @@ class MusicCurator:
         except KeyError as e:
             print(f"Missing key {e} in track dict")
 
+    @staticmethod
+    def print_groups(groups):
+        print("--- Grouping Results ---")
+
+        for name, tracks in groups.items():
+            print(f"{name}: {len(tracks)} tracks")
+
+            for track in tracks:
+                print(f"  - {track['name']} - {', '.join(track['artists'])}")
+
+
+class GenreCurator(BaseCurator):
+    """Last.fm tag-based genre classification (fetch + cache + manual completion)."""
+
     def fetch_artist_tags(self, artist):
         """LastFM API lookup for artist tags"""
         lookups = [
@@ -326,22 +261,182 @@ class MusicCurator:
 
         return None
 
+    def get_artist_tags(self, artist):
+        """Tags from the cache, or from Last.fm (then cached)."""
+        key = artist.casefold()
 
-def print_groups(groups):
-    print("--- Grouping Results ---")
+        if key not in self.artists_tags:
+            tags = self.fetch_artist_tags(artist)
+            if tags is None:  # Retry next run
+                return []
 
-    for name, tracks in groups.items():
-        print(f"{name}: {len(tracks)} tracks")
+            self.artists_tags[key] = tags
+
+        return self.artists_tags[key]
+
+    def categorize_track(self, track):
+        """Category of the first artist (in credit order) whose tags match a group."""
+        return next(
+            (
+                category
+                for artist in track["artists"]
+                if (category := categorize_music(self.get_artist_tags(artist)))
+                != "Unknown"
+            ),
+            "Unknown",
+        )
+
+    def categorize_tracks(self, tracks):
+        try:
+            for track in tracks:
+                track["category"] = self.categorize_track(track)
+        finally:
+            self.save_cache()
+
+    def complete_missing_tags(self, tracks):
+        """Offer to tag the still-unclassified artists and cache the answers."""
+        unknown = set()
+        for track in tracks:
+            if track["category"] == "Unknown":
+                unknown.add(track["artists"][0])
+
+        if not unknown:
+            return
+
+        answer = (
+            input(
+                f"\n{len(unknown)} artists are still unclassified. Add tags for them now? (y/n): "
+            )
+            .strip()
+            .casefold()
+        )
+
+        if answer not in ("y", "yes"):
+            return
+
+        print("--- Classify Unknown Artists (Enter = skip, q = stop) ---")
+
+        try:
+            for artist in unknown:
+                print(f"\n{artist}?:")
+
+                answer = input("Enter tags (comma-separated): ").strip()
+
+                tags = [tag.strip() for tag in answer.split(",") if tag.strip()]
+
+                if tags:
+                    key = artist.casefold()
+                    # New tags first so they take priority over existing ones
+                    self.artists_tags[key] = list(
+                        dict.fromkeys(tags + self.artists_tags.get(key, []))
+                    )
+        finally:
+            self.save_cache()
 
         for track in tracks:
-            print(f"  - {track['name']} - {', '.join(track['artists'])}")
+            track["category"] = self.categorize_track(track)
+
+    def group_by_genre(self, tracks):
+        """Group tracks using their previously calculated categories."""
+        groups = defaultdict(list)
+
+        for track in tracks:
+            groups[track["category"]].append(track)
+
+        return dict(groups)
+
+
+class MoodCurator(BaseCurator):
+    """LLM mood classification via Ollama. Uses only cached artist tags (never fresh Last.fm calls)."""
+
+    def _extra_context(self, track):
+        """Hook for future context sources (NLP, audio analysis). Return extra keys to merge into context."""
+        return {}
+
+    def get_track_context(self, track, index):
+        """Build the context dict for one track. Extra sources plug in via _extra_context."""
+        genre = "Unknown"
+        for artist in track["artists"]:
+            tags = self.artists_tags.get(artist.casefold())
+            if tags:
+                genre = ", ".join(tags)
+                break
+
+        context = {
+            "index": index,
+            "name": track["name"],
+            "artist": track["artists"][0] if track["artists"] else "Unknown",
+            "genre": genre,
+        }
+        context.update(self._extra_context(track))
+        return context
+
+    @staticmethod
+    def parse_llm_response(raw, tracks):
+        """Parse the LLM's JSON response into {mood: [tracks]}, validating indices."""
+        text = raw.strip()
+
+        fence = re.search(r"```(?:json)?\s*(.*?)```", text, re.DOTALL)
+        if fence:
+            text = fence.group(1)
+
+        match = re.search(r"\{.*\}", text, re.DOTALL)
+        if not match:
+            return {}
+
+        try:
+            data = json.loads(match.group(0))
+        except json.JSONDecodeError:
+            return {}
+
+        if not isinstance(data, dict):
+            return {}
+
+        groups = defaultdict(list)
+        for mood, indices in data.items():
+            if not isinstance(indices, list):
+                continue
+            for idx in indices:
+                try:
+                    i = int(idx)
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= i < len(tracks):
+                    groups[str(mood)].append(tracks[i])
+
+        return dict(groups)
+
+    def group_by_llm(self, tracks):
+        """Uses Ollama to categorize tracks into moods."""
+        print("\nAnalyzing moods using Ollama...")
+        context_list = [self.get_track_context(t, i) for i, t in enumerate(tracks)]
+
+        prompt = f"""I will provide a list of songs. Group them into buckets based on mood (e.g., Chilling, Calm, Sport Motivation, Sad, Energetic).
+Return ONLY a valid JSON object where keys are moods and values are lists of track indices (the "index" field).
+Songs: {json.dumps(context_list)}"""
+
+        payload = {"model": OLLAMA_MODEL, "prompt": prompt, "stream": False}
+
+        try:
+            response = requests.post(f"{OLLAMA_BASE_URL}/api", json=payload, timeout=120)
+            response.raise_for_status()
+            raw_response = response.json()["response"]
+        except (requests.RequestException, ValueError, KeyError) as e:
+            print(f"LLM Error: {e}")
+            return {}
+
+        return self.parse_llm_response(raw_response, tracks)
 
 
 if __name__ == "__main__":
-    curator = MusicCurator()
+    print("Choose grouping method:")
+    print("1. LLM Mood Analysis")
+    print("2. Genre Merging")
+    choice = input("Enter 1 or 2: ").strip().casefold()
+
+    curator = MoodCurator() if choice == "1" else GenreCurator()
 
     try:
-        # TODO: Verify and correct the playlist selections (only one?)
         playlist = curator.get_user_playlist()
 
         print(f"Selected: {playlist['name']}")
@@ -359,13 +454,17 @@ if __name__ == "__main__":
 
     # Future work:
     # - Add licensed lyric/review context to improve mood classification.
-    # - Analyze user-owned or licensed audio for sentiment and tempo.
+    # - Analyze user-owned or licensed audio for sentiment and tempo: Download 30s via modifying the mp3_song_download.py file to be able to download temproally a part, analyse and delete after.
     # - Add mood-based grouping using independently sourced data.
 
-    curator.complete_missing_tags(tracks)
+    if choice == "1":
+        groups = MoodCurator().group_by_llm(tracks)
+    else:
+        curator.categorize_tracks(tracks)
+        curator.complete_missing_tags(tracks)
+        groups = curator.group_by_genre(tracks)
 
-    groups = curator.group_by_genre(tracks)
-    print_groups(groups)
+    BaseCurator.print_groups(groups)
 
     create_now = (
         input("\nCreate/Update these playlists on Spotify? (y/n): ").strip().casefold()
@@ -374,8 +473,7 @@ if __name__ == "__main__":
     if create_now in ("y", "yes"):
         print("\nSyncing playlists...")
         for name, group in groups.items():
-            if name == "Unknown":
-                continue
-            curator.sync_playlist(name, group)
+            if name != "Unknown":
+                curator.sync_playlist(name, group)
     else:
         print("No playlists created.")
