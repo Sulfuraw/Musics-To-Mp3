@@ -54,23 +54,14 @@ GENRE_GROUPS = {
 # fmt: on
 
 
-def classify_genre(genre):
-    genre = genre.casefold().strip()
-    return next(
-        (
-            category
-            for category, keywords in GENRE_GROUPS.items()
-            if any(keyword in genre for keyword in keywords)
-        ),
-        "Unknown",
-    )
+def print_groups(groups):
+    print("--- Grouping Results ---")
 
+    for name, tracks in groups.items():
+        print(f"{name}: {len(tracks)} tracks")
 
-def categorize_music(tags):
-    """Return the category of the first tag that matches a group."""
-    return next(
-        (cat for genre in tags if (cat := classify_genre(genre)) != "Unknown"), "Unknown"
-    )
+        for track in tracks:
+            print(f"  - {track['name']} - {', '.join(track['artists'])}")
 
 
 class BaseCurator:
@@ -205,16 +196,6 @@ class BaseCurator:
         except KeyError as e:
             print(f"Missing key {e} in track dict")
 
-    @staticmethod
-    def print_groups(groups):
-        print("--- Grouping Results ---")
-
-        for name, tracks in groups.items():
-            print(f"{name}: {len(tracks)} tracks")
-
-            for track in tracks:
-                print(f"  - {track['name']} - {', '.join(track['artists'])}")
-
 
 class GenreCurator(BaseCurator):
     """Last.fm tag-based genre classification (fetch + cache + manual completion)."""
@@ -274,13 +255,33 @@ class GenreCurator(BaseCurator):
 
         return self.artists_tags[key]
 
+    @staticmethod
+    def categorize_tag(tag):
+        """Return the category of the first lastfm tag that matches the bigger genre groups or Unknown."""
+        tag = tag.casefold().strip()
+        return next(
+            (
+                category
+                for category, keywords in GENRE_GROUPS.items()
+                if any(keyword in tag for keyword in keywords)
+            ),
+            "Unknown",
+        )
+
+    def categorize_music(self, tags):
+        """Return the category of the first tag that matches a group."""
+        return next(
+            (cat for tag in tags if (cat := self.categorize_tag(tag)) != "Unknown"),
+            "Unknown",
+        )
+
     def categorize_track(self, track):
         """Category of the first artist (in credit order) whose tags match a group."""
         return next(
             (
                 category
                 for artist in track["artists"]
-                if (category := categorize_music(self.get_artist_tags(artist)))
+                if (category := self.categorize_music(self.get_artist_tags(artist)))
                 != "Unknown"
             ),
             "Unknown",
@@ -321,6 +322,8 @@ class GenreCurator(BaseCurator):
                 print(f"\n{artist}?:")
 
                 answer = input("Enter tags (comma-separated): ").strip()
+                if answer == "q":
+                    break
 
                 tags = [tag.strip() for tag in answer.split(",") if tag.strip()]
 
@@ -354,22 +357,21 @@ class MoodCurator(BaseCurator):
         return {}
 
     def get_track_context(self, track, index):
-        """Build the context dict for one track. Extra sources plug in via _extra_context."""
-        genre = "Unknown"
+        """Build the context dict for one track. Extra sources plug in via _extra_context.
+        Modify the track object in-place to add more context to it.
+        """
+        tags = ""
         for artist in track["artists"]:
-            tags = self.artists_tags.get(artist.casefold())
-            if tags:
-                genre = ", ".join(tags)
-                break
+            tags_temp = self.artists_tags.get(artist.casefold())
+            if tags_temp:
+                tags += ", ".join(tags_temp)
 
-        context = {
-            "index": index,
-            "name": track["name"],
-            "artist": track["artists"][0] if track["artists"] else "Unknown",
-            "genre": genre,
-        }
-        context.update(self._extra_context(track))
-        return context
+        track["index"] = index
+        # artists changes from an array to a string for llm query
+        track["artists"] = ", ".join(track["artists"]) if track["artists"] else "Unknown"
+        track["tags"] = tags if tags else "Unknown"
+        track.update(self._extra_context(track))
+        return track
 
     @staticmethod
     def parse_llm_response(raw, tracks):
@@ -411,7 +413,16 @@ class MoodCurator(BaseCurator):
         print("\nAnalyzing moods using Ollama...")
         context_list = [self.get_track_context(t, i) for i, t in enumerate(tracks)]
 
-        prompt = f"""I will provide a list of songs. Group them into buckets based on mood (e.g., Chilling, Calm, Sport Motivation, Sad, Energetic).
+        prompt = f"""I will provide a list of songs. Group them into buckets based on mood/vibe. These are the groups:
+- Melancholic: Emotional, sadness, nostalgia, introspection, vulnerability, loneliness, personal struggles.
+- Intense: Dark, dark atmosphere, anger, rebellion, tension, raw energy, aggression.
+- Energetic: Euphoric, happiness, adrenaline, motivation, empowerment, confidence, feeling unstoppable, positive, excitement.
+- Feel-good: Carefree, summer, freedom, relaxation, dancing, playful energy, good vibes, enjoyment.
+- Dreamy: Atmospheric, hypnotic, immersive, experimental, ethereal, mysterious, otherworldly.
+- Romantic: Intimate, love, desire, tenderness, sensuality, emotional connection.
+- Groovy: Cool, swagger, rhythm, groove, smoothness, effortless confidence, catchy beats.
+- Orchestral: Cinematic, epic, symphonic, dramatic, soundtrack, grand.
+- Out of category: If a song doesn't feel like any of the category.
 Return ONLY a valid JSON object where keys are moods and values are lists of track indices (the "index" field).
 Songs: {json.dumps(context_list)}"""
 
@@ -458,13 +469,13 @@ if __name__ == "__main__":
     # - Add mood-based grouping using independently sourced data.
 
     if choice == "1":
-        groups = MoodCurator().group_by_llm(tracks)
+        groups = curator.group_by_llm(tracks)
     else:
         curator.categorize_tracks(tracks)
         curator.complete_missing_tags(tracks)
         groups = curator.group_by_genre(tracks)
 
-    BaseCurator.print_groups(groups)
+    print_groups(groups)
 
     create_now = (
         input("\nCreate/Update these playlists on Spotify? (y/n): ").strip().casefold()
