@@ -12,9 +12,12 @@ from spotipy.oauth2 import SpotifyOAuth
 load_dotenv()
 
 ARTISTS_TAGS_CACHE = "artists_tags.json"
+LASTFM_BASE_URL = "https://ws.audioscrobbler.com/2.0/"
 LASTFM_API_KEY = os.getenv("LASTFM_API_KEY")
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL")
+MUSICBRAINZ_BASE_URL = "https://musicbrainz.org/ws/2"
+MUSICBRAINZ_USER_AGENT = os.getenv("MUSICBRAINZ_USER_AGENT")
 
 # fmt: off
 GENRE_GROUPS = {
@@ -201,7 +204,10 @@ class GenreCurator(BaseCurator):
     """Last.fm tag-based genre classification (fetch + cache + manual completion)."""
 
     def fetch_artist_tags(self, artist):
-        """LastFM API lookup for artist tags"""
+        """LastFM API lookup for artist tags.
+        ! Caution: The lastfm api went behind a yearly paywall during development of this app...
+        ! Alternative is developped under.
+        """
         lookups = [
             ## Rarely return anything sadly so instead of per-track tags,
             ## We save artist tags only
@@ -242,16 +248,49 @@ class GenreCurator(BaseCurator):
 
         return None
 
-    def get_artist_tags(self, artist):
-        """Tags from the cache, or from Last.fm (then cached)."""
+    def fetch_artist_tags_musicbrainz(self, artist):
+        """Fetch artist tags from MusicBrainz. Returns list of tag names, or None on failure."""
+        try:
+            search = self.session.get(
+                f"{MUSICBRAINZ_BASE_URL}/artist",
+                params={"query": f'artist:"{artist}"', "fmt": "json", "limit": 1},
+                headers={"User-Agent": MUSICBRAINZ_USER_AGENT},
+                timeout=10,
+            )
+            search.raise_for_status()
+            artists = search.json().get("artists", [])
+            if not artists:
+                return None
+
+            artist_id = artists[0]["id"]
+
+            detail = self.session.get(
+                f"{MUSICBRAINZ_BASE_URL}/artist/{artist_id}",
+                params={"inc": "tags", "fmt": "json"},
+                headers={"User-Agent": MUSICBRAINZ_USER_AGENT},
+                timeout=10,
+            )
+            detail.raise_for_status()
+            tags = detail.json().get("tags", [])
+            return [t["name"] for t in tags if t.get("name")]
+        except (requests.RequestException, ValueError, KeyError) as error:
+            print(f"MusicBrainz error ({artist}): {error}")
+            return None
+
+    def get_artist_tags(self, artist, retry=False):
+        """Tags from the cache, or from Last.fm + MusicBrainz (then cached)."""
         key = artist.casefold()
 
-        if key not in self.artists_tags:
-            tags = self.fetch_artist_tags(artist)
-            if tags is None:  # Retry next run
+        if (key not in self.artists_tags or not self.artists_tags[key]) or retry:
+            tags = self.fetch_artist_tags(artist) or []
+            mb_tags = self.fetch_artist_tags_musicbrainz(artist) or []
+            # Existing (Last.fm) tags first, then MusicBrainz, deduped
+            merged = list(dict.fromkeys(tags + mb_tags))
+            if not merged:
                 return []
-
-            self.artists_tags[key] = tags
+            # In case of retry, take the old values and merge them
+            merged = list(dict.fromkeys(self.artists_tags.get(key, []) + mb_tags))
+            self.artists_tags[key] = merged
 
         return self.artists_tags[key]
 
@@ -281,7 +320,7 @@ class GenreCurator(BaseCurator):
             (
                 category
                 for artist in track["artists"]
-                if (category := self.categorize_music(self.get_artist_tags(artist)))
+                if (category := self.categorize_music(self.get_artist_tags(artist, True)))
                 != "Unknown"
             ),
             "Unknown",
