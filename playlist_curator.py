@@ -7,6 +7,7 @@ from collections import defaultdict
 import requests
 import spotipy
 from dotenv import load_dotenv
+from ollama import Client
 from spotipy.exceptions import SpotifyException
 from spotipy.oauth2 import SpotifyOAuth
 
@@ -401,26 +402,34 @@ class GenreCurator(BaseCurator):
 class MoodCurator(BaseCurator):
     """LLM mood classification via Ollama. Uses only cached artist tags (never fresh Last.fm calls)."""
 
+    LLM_BATCH_SIZE = 20
+
+    def __init__(self):
+        super().__init__()
+        self.llm_client = Client(host=OLLAMA_BASE_URL)
+
     def _extra_context(self, track):
         """Hook for future context sources (NLP, audio analysis). Return extra keys to merge into context."""
         return {}
 
     def get_track_context(self, track, index):
-        """Build the context dict for one track. Extra sources plug in via _extra_context.
-        Modify the track object in-place to add more context to it.
-        """
+        """Build the context dict for one track. Extra sources plug in via _extra_context."""
         tags = ""
         for artist in track["artists"]:
             tags_temp = self.artists_tags.get(artist.casefold())
             if tags_temp:
                 tags += ", ".join(tags_temp)
 
-        track["index"] = index
-        # artists changes from an array to a string for llm query
-        track["artists"] = ", ".join(track["artists"]) if track["artists"] else "Unknown"
-        track["tags"] = tags if tags else "Unknown"
-        track.update(self._extra_context(track))
-        return track
+        new_track = {}
+        new_track["index"] = index
+        # # artists changes from an array to a string for llm query
+        # track["artists"] = ", ".join(track["artists"]) if track["artists"] else "Unknown"
+        new_track["artists"] = track["artists"]
+        new_track["name"] = track["name"]
+        new_track["album"] = track["album"]
+        new_track["tags"] = tags if tags else "Unknown"
+        new_track.update(self._extra_context(track))
+        return new_track
 
     @staticmethod
     def parse_llm_response(raw, tracks):
@@ -458,34 +467,112 @@ class MoodCurator(BaseCurator):
         return dict(groups)
 
     def group_by_llm(self, tracks):
-        """Uses Ollama to categorize tracks into moods."""
+        """Groups tracks by mood using Ollama, batching requests to stay within context limits."""
         print("\nAnalyzing moods using Ollama...")
-        context_list = [self.get_track_context(t, i) for i, t in enumerate(tracks)]
 
-        prompt = f"""I will provide a list of songs. Group them into buckets based on mood/vibe. These are the groups:
-- Melancholic: Emotional, sadness, nostalgia, introspection, vulnerability, loneliness, personal struggles.
-- Intense: Dark, dark atmosphere, anger, rebellion, tension, raw energy, aggression.
-- Energetic: Euphoric, happiness, adrenaline, motivation, empowerment, confidence, feeling unstoppable, positive, excitement.
-- Feel-good: Carefree, summer, freedom, relaxation, dancing, playful energy, good vibes, enjoyment.
-- Dreamy: Atmospheric, hypnotic, immersive, experimental, ethereal, mysterious, otherworldly.
-- Romantic: Intimate, love, desire, tenderness, sensuality, emotional connection.
-- Groovy: Cool, swagger, rhythm, groove, smoothness, effortless confidence, catchy beats.
-- Orchestral: Cinematic, epic, symphonic, dramatic, soundtrack, grand.
-- Out of category: If a song doesn't feel like any of the category.
-Return ONLY a valid JSON object where keys are moods and values are lists of track indices (the "index" field).
-Songs: {json.dumps(context_list)}"""
+        if not tracks:
+            return {}
 
-        payload = {"model": OLLAMA_MODEL, "prompt": prompt, "stream": False}
+        groups = defaultdict(list)
+
+        for start in range(0, len(tracks), self.LLM_BATCH_SIZE):
+            batch = tracks[start : start + self.LLM_BATCH_SIZE]
+            print(
+                f"Processing batch {start // self.LLM_BATCH_SIZE + 1} ({len(batch)} tracks)..."
+            )
+
+            batch_groups = self.query_llm_batch(batch, start, tracks)
+            for mood, grouped in batch_groups.items():
+                groups[mood].extend(grouped)
+
+        # Safety net: any track the LLM never assigned (e.g. parse failures) goes to "Out of category"
+        assigned = {id(t) for grouped in groups.values() for t in grouped}
+        for track in tracks:
+            if id(track) not in assigned:
+                groups["Out of category"].append(track)
+
+        return dict(groups)
+
+    def query_llm_batch(self, batch_tracks, start, all_tracks):
+        """Groups tracks by mood using an Ollama llm."""
+        if not batch_tracks:
+            return {}
+
+        context_list = [
+            self.get_track_context(t, start + i) for i, t in enumerate(batch_tracks)
+        ]
+        print("context_list", json.dumps(context_list, ensure_ascii=False))
+
+        moods = [
+            "Melancholic",
+            "Intense",
+            "Energetic",
+            "Feel-good",
+            "Dreamy",
+            "Romantic",
+            "Groovy",
+            "Orchestral",
+            "Out of category",
+        ]
+
+        prompt = f"""
+        Group these songs into mood/vibe categories.
+
+        Categories:
+        - Melancholic: Emotional, sadness, nostalgia, introspection, vulnerability, loneliness, personal struggles
+        - Intense: Dark, dark atmosphere, anger, rebellion, tension, raw energy, aggression
+        - Energetic: Euphoric, happiness, adrenaline, motivation, empowerment, confidence, feeling unstoppable, positive, excitement
+        - Feel-good: Carefree, summer, freedom, relaxation, dancing, playful energy, good vibes, enjoyment
+        - Dreamy: Atmospheric, hypnotic, immersive, experimental, ethereal, mysterious, otherworldly
+        - Romantic: Intimate, love, desire, tenderness, sensuality, emotional connection
+        - Groovy: Cool, swagger, rhythm, groove, smoothness, effortless confidence, catchy beats
+        - Orchestral: Cinematic, epic, symphonic, dramatic, soundtrack, grand
+        - Out of category: If a song doesn't feel like any of the category
+
+        Rules:
+        - Assign every song to exactly one category.
+        - Use only the provided categories.
+        - Use original track indices.
+        - Never invent indices.
+        - Return only the valid JSON object.
+
+        Songs:
+        {json.dumps(context_list, ensure_ascii=False)}
+        """
+
+        schema = {
+            "type": "object",
+            "properties": {
+                mood: {"type": "array", "items": {"type": "integer"}} for mood in moods
+            },
+            "required": moods,
+            "additionalProperties": False,
+        }
 
         try:
-            response = requests.post(f"{OLLAMA_BASE_URL}/api", json=payload, timeout=120)
-            response.raise_for_status()
-            raw_response = response.json()["response"]
+            response = self.llm_client.chat(
+                model=OLLAMA_MODEL,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": "You are a music mood classification assistant. Return strictly valid JSON.",
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+                format=schema,
+                options={"temperature": 0.2, "top_p": 0.9, "num_predict": 8192},
+                think="low",
+                stream=False,
+            )
+
+            raw_response = response.message.content
+            print("raw_response", raw_response)
+
+            return self.parse_llm_response(raw_response, all_tracks)
+
         except (requests.RequestException, ValueError, KeyError) as e:
             print(f"LLM Error: {e}")
             return {}
-
-        return self.parse_llm_response(raw_response, tracks)
 
 
 if __name__ == "__main__":
