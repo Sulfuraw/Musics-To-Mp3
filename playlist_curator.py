@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import time
 from collections import defaultdict
 
 import requests
@@ -157,16 +158,13 @@ class BaseCurator:
 
     def sync_playlist(self, name, tracks):
         """Add missing tracks to the existing playlist, or create it if absent."""
+        name = name.casefold()[:100]
         try:
             new_track_uris = [track["uri"] for track in tracks]
             # During creation of new playlists, they are not added to the list used here
             # Cause we don't add two times the same.
             existing_playlist = next(
-                (
-                    p
-                    for p in self.user_known_playlists
-                    if p["name"].casefold() == name.casefold()
-                ),
+                (p for p in self.user_known_playlists if p["name"].casefold() == name),
                 None,
             )
 
@@ -186,7 +184,7 @@ class BaseCurator:
                 print(f"Updated: {name} (+{len(missing)} tracks)")
                 return
 
-            playlist = self.sp.current_user_playlist_create(name=name[:100], public=False)
+            playlist = self.sp.current_user_playlist_create(name=name, public=False)
 
             for index in range(0, len(new_track_uris), 100):
                 self.sp.playlist_add_items(
@@ -202,6 +200,10 @@ class BaseCurator:
 
 class GenreCurator(BaseCurator):
     """Last.fm tag-based genre classification (fetch + cache + manual completion)."""
+
+    def __init__(self):
+        super().__init__()
+        self._checked_this_run = set()
 
     def fetch_artist_tags(self, artist):
         """LastFM API lookup for artist tags.
@@ -232,8 +234,8 @@ class GenreCurator(BaseCurator):
 
                 response.raise_for_status()
                 data = response.json()
-            except (requests.RequestException, ValueError) as error:
-                print(f"Last.fm error ({artist}): {error}")
+            except (requests.RequestException, ValueError) as _:
+                # print(f"Last.fm error ({artist}): {error}") # replace _ by error if uncomment
                 continue
 
             if data.get("error"):
@@ -248,11 +250,15 @@ class GenreCurator(BaseCurator):
 
         return None
 
-    def fetch_artist_tags_musicbrainz(self, artist):
+    def fetch_artist_tags_musicbrainz(self, artist, retries=0):
         """Fetch artist tags from MusicBrainz. Returns list of tag names, or None on failure."""
+        # Retry cause musicBrainz api gives a lot of 503 even with lots of delay between requests
+        if retries == 10:
+            return None
         try:
+            time.sleep(1)  # Slow spam of MusicBrainz API
             search = self.session.get(
-                f"{MUSICBRAINZ_BASE_URL}/artist",
+                f"{MUSICBRAINZ_BASE_URL}/artist/",
                 params={"query": f'artist:"{artist}"', "fmt": "json", "limit": 1},
                 headers={"User-Agent": MUSICBRAINZ_USER_AGENT},
                 timeout=10,
@@ -274,14 +280,18 @@ class GenreCurator(BaseCurator):
             tags = detail.json().get("tags", [])
             return [t["name"] for t in tags if t.get("name")]
         except (requests.RequestException, ValueError, KeyError) as error:
-            print(f"MusicBrainz error ({artist}): {error}")
-            return None
+            if retries == 9:
+                print(f"MusicBrainz error ({artist}): {error}")
+            return self.fetch_artist_tags_musicbrainz(artist, retries + 1)
 
     def get_artist_tags(self, artist, retry=False):
         """Tags from the cache, or from Last.fm + MusicBrainz (then cached)."""
         key = artist.casefold()
 
-        if (key not in self.artists_tags or not self.artists_tags[key]) or retry:
+        if (key not in self.artists_tags or not self.artists_tags[key]) or (
+            retry and key not in self._checked_this_run
+        ):
+            self._checked_this_run.add(key)
             tags = self.fetch_artist_tags(artist) or []
             mb_tags = self.fetch_artist_tags_musicbrainz(artist) or []
             # Existing (Last.fm) tags first, then MusicBrainz, deduped
@@ -289,7 +299,7 @@ class GenreCurator(BaseCurator):
             if not merged:
                 return []
             # In case of retry, take the old values and merge them
-            merged = list(dict.fromkeys(self.artists_tags.get(key, []) + mb_tags))
+            merged = list(dict.fromkeys(self.artists_tags.get(key, []) + merged))
             self.artists_tags[key] = merged
 
         return self.artists_tags[key]
@@ -320,7 +330,7 @@ class GenreCurator(BaseCurator):
             (
                 category
                 for artist in track["artists"]
-                if (category := self.categorize_music(self.get_artist_tags(artist, True)))
+                if (category := self.categorize_music(self.get_artist_tags(artist)))
                 != "Unknown"
             ),
             "Unknown",
